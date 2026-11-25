@@ -7,7 +7,9 @@ def metadata(batch, *, values=None, masks=None, valid=None):
     return {
         "au": values if values is not None else torch.ones(batch, 12),
         "mask": masks if masks is not None else torch.ones(batch, 49, 12),
-        "au_valid": valid if valid is not None else torch.ones(batch, dtype=torch.bool),
+        "au_valid": (
+            valid if valid is not None else torch.ones(batch, 12, dtype=torch.bool)
+        ),
         "landmark_valid": torch.ones(batch, dtype=torch.bool),
     }
 

@@ -9,6 +9,7 @@ from PIL import Image
 from cs_aualign_vit.data.au_guidance import (
     AU_COLUMNS,
     AU_IDS,
+    AU_VALID_COLUMNS,
     AUCache,
     AUSpatialCache,
     build_au_mask,
@@ -22,7 +23,9 @@ from cs_aualign_vit.data.transforms import GuidanceTransform
 
 def write_cache(path, rows):
     with path.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["sample_id", "status", *AU_COLUMNS])
+        writer = csv.DictWriter(
+            stream, fieldnames=["sample_id", *AU_COLUMNS, *AU_VALID_COLUMNS]
+        )
         writer.writeheader()
         writer.writerows(rows)
 
@@ -32,21 +35,21 @@ def test_au_cache_validates_schema_range_and_missing_samples(tmp_path):
     write_cache(
         path,
         [
-            {"sample_id": "ok", "status": "success", **dict.fromkeys(AU_COLUMNS, 2.5)},
-            {"sample_id": "failed", "status": "failed", **dict.fromkeys(AU_COLUMNS, "")},
+            {"sample_id": "ok", **dict.fromkeys(AU_COLUMNS, 0.5), **dict.fromkeys(AU_VALID_COLUMNS, 1)},
+            {"sample_id": "failed", **dict.fromkeys(AU_COLUMNS, 0), **dict.fromkeys(AU_VALID_COLUMNS, 0)},
         ],
     )
     cache = AUCache(path)
     values, valid = cache.get("ok")
-    assert valid and torch.equal(values, torch.full((12,), 0.5))
-    assert cache.get("failed")[1] is False
-    assert cache.get("missing")[1] is False
+    assert valid.all() and torch.equal(values, torch.full((12,), 0.5))
+    assert not cache.get("failed")[1].any()
+    assert not cache.get("missing")[1].any()
 
     write_cache(
         path,
-        [{"sample_id": "bad", "status": "success", **dict.fromkeys(AU_COLUMNS, 6)}],
+        [{"sample_id": "bad", **dict.fromkeys(AU_COLUMNS, 2), **dict.fromkeys(AU_VALID_COLUMNS, 1)}],
     )
-    with pytest.raises(ValueError, match=r"outside \[0, 5\]"):
+    with pytest.raises(ValueError, match=r"outside \[0, 1\]"):
         AUCache(path)
 
 
@@ -69,11 +72,13 @@ def test_mask_guidance_direction_missing_fallback_and_shuffle():
     assert not torch.count_nonzero(guidance[1])
 
     values = torch.arange(36, dtype=torch.float32).reshape(3, 12)
+    channel_valid = torch.ones_like(values, dtype=torch.bool)
+    channel_valid[1] = False
     shuffled, changed = shuffle_valid_au(
-        values, torch.tensor([True, False, True]), generator=torch.Generator().manual_seed(1)
+        values, channel_valid, generator=torch.Generator().manual_seed(1)
     )
     assert torch.equal(shuffled[1], values[1])
-    assert changed == int((shuffled != values).any(dim=1).sum())
+    assert changed == int((shuffled != values).sum())
 
 
 def test_guidance_transform_flips_image_and_mask_together(monkeypatch):

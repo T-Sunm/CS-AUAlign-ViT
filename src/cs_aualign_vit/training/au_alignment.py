@@ -27,8 +27,8 @@ def _domain_statistics(tokens, intensities, masks, au_valid, spatial_valid, tau_
     batch = tokens.shape[0]
     if intensities.shape != (batch, 12) or masks.shape != (batch, 49, 12):
         raise ValueError("AU intensities and masks must have shapes [B, 12] and [B, 49, 12]")
-    if au_valid.shape != (batch,) or spatial_valid.shape != (batch,):
-        raise ValueError("AU and spatial validity must have shape [B]")
+    if au_valid.shape != (batch, 12) or spatial_valid.shape != (batch,):
+        raise ValueError("AU and spatial validity must have shapes [B, 12] and [B]")
     if au_valid.dtype != torch.bool or spatial_valid.dtype != torch.bool:
         raise TypeError("AU and spatial validity must be boolean")
 
@@ -45,7 +45,7 @@ def _domain_statistics(tokens, intensities, masks, au_valid, spatial_valid, tau_
     region_features = torch.einsum("bic,bid->bcd", spatial, native)
     region_features = region_features / (mask_mass[..., None] + epsilon)
     valid = (
-        au_valid.to(device)[:, None]
+        au_valid.to(device)
         & spatial_valid.to(device)[:, None]
         & (mask_mass >= tau_mask)
     )

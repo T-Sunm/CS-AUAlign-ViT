@@ -21,8 +21,8 @@ def post_update_metrics(trainer, source_batch, target_batch):
     source_images, _, source_au = source_batch
     target_images, _, target_au = target_batch
     valid = (
-        source_au["au_valid"] & source_au["spatial_valid"]
-        & target_au["au_valid"] & target_au["spatial_valid"]
+        source_au["au_valid"] & source_au["spatial_valid"][:, None]
+        & target_au["au_valid"] & target_au["spatial_valid"][:, None]
     )
     guidance = compute_guidance(
         target_au["au"], source_au["au"],

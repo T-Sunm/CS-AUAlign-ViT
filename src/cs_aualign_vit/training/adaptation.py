@@ -292,9 +292,9 @@ class AdaptationTrainer:
                 shuffled = source_changed + target_changed
             valid_pairs = (
                 source_au["au_valid"]
-                & source_spatial_valid
                 & target_au["au_valid"]
-                & target_spatial_valid
+                & source_spatial_valid[:, None]
+                & target_spatial_valid[:, None]
             )
             guidance = compute_guidance(
                 target_p,
@@ -304,8 +304,8 @@ class AdaptationTrainer:
                 valid_pairs,
             ).to(self.device)
             guidance_metrics = {
-                "au_nonzero_pair_ratio": float(valid_pairs.float().mean()),
-                "au_shuffled_ratio": shuffled / (2 * len(source_images)),
+                "au_nonzero_pair_ratio": float(valid_pairs.any(dim=1).float().mean()),
+                "au_shuffled_ratio": shuffled / (2 * source_au["au_valid"].numel()),
                 "au_g_mean": float(guidance.mean()),
                 "au_g_std": float(guidance.std()),
             }

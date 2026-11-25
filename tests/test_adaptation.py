@@ -63,7 +63,7 @@ class GuidedDataset(Dataset):
         metadata = {
             "au": torch.full((12,), 0.25 + 0.5 * index),
             "mask": torch.ones(49, 12),
-            "au_valid": True,
+            "au_valid": torch.ones(12, dtype=torch.bool),
             "landmark_valid": True,
         }
         identity = self.sample_ids[index] if self.target else 0

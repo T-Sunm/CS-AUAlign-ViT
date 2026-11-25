@@ -127,15 +127,20 @@ def main():
             target_au = {key: value[:count].to(device) for key, value in target_au.items()}
             valid = (
                 source_au["au_valid"]
-                & source_au["spatial_valid"]
                 & target_au["au_valid"]
-                & target_au["spatial_valid"]
+                & source_au["spatial_valid"][:, None]
+                & target_au["spatial_valid"][:, None]
             )
-            strong = valid & (source_au["au"].amax(-1) >= args.strong_au) & (target_au["au"].amax(-1) >= args.strong_au)
-            valid_pairs += int(valid.sum())
+            valid_rows = valid.any(dim=1)
+            strong = (
+                valid_rows
+                & ((source_au["au"] * valid).amax(-1) >= args.strong_au)
+                & ((target_au["au"] * valid).amax(-1) >= args.strong_au)
+            )
+            valid_pairs += int(valid_rows.sum())
             strong_pairs += int(strong.sum())
             processed_batches += 1
-            if not valid.any():
+            if not valid_rows.any():
                 continue
             guidance = compute_guidance(target_au["au"], source_au["au"], target_au["mask"], source_au["mask"], valid)
             with torch.autocast(device_type=device.type, enabled=amp):
@@ -150,7 +155,7 @@ def main():
                     ("s2t", bcs.target, qs, kt, guidance.transpose(-2, -1), bcs.lambda_source_to_target),
                 ):
                     logits = attention_logits(block, query, key)
-                    logit_stds[direction].append(measure(logits, matrix, lam, args.scales, valid, strong, results[direction]))
+                    logit_stds[direction].append(measure(logits, matrix, lam, args.scales, valid_rows, strong, results[direction]))
             if enough_evidence(
                 processed_batches,
                 strong_pairs,

@@ -195,7 +195,7 @@ def test_source_interface(tmp_path):
 
 
 def test_heatmap_loader_uses_conservative_spatial_validity(tmp_path):
-    from cs_aualign_vit.data.au_guidance import AU_COLUMNS, AU_IDS
+    from cs_aualign_vit.data.au_guidance import AU_COLUMNS, AU_IDS, AU_VALID_COLUMNS
     from cs_aualign_vit.data.datasets import build_loader
     from cs_aualign_vit.data.manifests import sha256
 
@@ -204,10 +204,16 @@ def test_heatmap_loader_uses_conservative_spatial_validity(tmp_path):
     sample_id = next(row["sample_id"] for row in read_jsonl(manifest) if row["split"] == "train")
     au_cache = tmp_path / "au.csv"
     with au_cache.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["sample_id", "status", *AU_COLUMNS])
+        writer = csv.DictWriter(
+            stream, fieldnames=["sample_id", *AU_COLUMNS, *AU_VALID_COLUMNS]
+        )
         writer.writeheader()
         writer.writerow(
-            {"sample_id": sample_id, "status": "success", **dict.fromkeys(AU_COLUMNS, 2.5)}
+            {
+                "sample_id": sample_id,
+                **dict.fromkeys(AU_COLUMNS, 0.5),
+                **dict.fromkeys(AU_VALID_COLUMNS, 1),
+            }
         )
     spatial = tmp_path / "spatial"
     spatial.mkdir()
@@ -237,7 +243,7 @@ def test_heatmap_loader_uses_conservative_spatial_validity(tmp_path):
         )
     )
     guidance = batch[2]
-    assert guidance["au_valid"].item()
+    assert guidance["au_valid"].all()
     assert guidance["landmark_valid"].item()
     assert not guidance["heatmap_valid"].item()
     assert not guidance["spatial_valid"].item()

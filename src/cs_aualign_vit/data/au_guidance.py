@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 AU_IDS = (1, 2, 4, 5, 6, 9, 12, 15, 17, 20, 25, 26)
 AU_COLUMNS = tuple(f"au_{au}_intensity" for au in AU_IDS)
+AU_VALID_COLUMNS = tuple(f"au_{au}_valid" for au in AU_IDS)
 AU_REGIONS = {
     1: "brow",
     2: "brow",
@@ -30,13 +31,13 @@ SPATIAL_FILES = ("spatial_masks.npy", "peaks.npy", "index.csv", "metadata.json")
 
 
 class AUCache:
-    """Strict sample-id keyed view of a LibreFace CSV export."""
+    """Strict sample-id keyed view of a normalized 12-channel AU cache."""
 
     def __init__(self, path):
         self.path = Path(path).resolve()
         with self.path.open(newline="") as stream:
             reader = csv.DictReader(stream)
-            required = {"sample_id", "status", *AU_COLUMNS}
+            required = {"sample_id", *AU_COLUMNS, *AU_VALID_COLUMNS}
             missing = required - set(reader.fieldnames or ())
             if missing:
                 raise ValueError(f"AU cache is missing columns: {sorted(missing)}")
@@ -45,24 +46,28 @@ class AUCache:
                 sample_id = row["sample_id"]
                 if not sample_id or sample_id in self._records:
                     raise ValueError(f"Invalid or duplicate AU sample_id at line {line}")
-                if row["status"] == "success":
-                    try:
-                        values = torch.tensor([float(row[c]) for c in AU_COLUMNS])
-                    except ValueError as error:
-                        raise ValueError(f"Non-numeric AU value at line {line}") from error
-                    if not torch.isfinite(values).all() or not (
-                        (0 <= values) & (values <= 5)
-                    ).all():
-                        raise ValueError(f"AU intensity outside [0, 5] at line {line}")
-                    self._records[sample_id] = (values / 5.0, True)
-                elif row["status"] == "failed":
-                    self._records[sample_id] = (torch.zeros(len(AU_IDS)), False)
-                else:
-                    raise ValueError(f"Invalid AU status at line {line}: {row['status']!r}")
+                try:
+                    values = torch.tensor([float(row[c]) for c in AU_COLUMNS])
+                except ValueError as error:
+                    raise ValueError(f"Non-numeric AU value at line {line}") from error
+                validity = []
+                for column in AU_VALID_COLUMNS:
+                    if row[column] not in {"0", "1"}:
+                        raise ValueError(f"Invalid AU validity at line {line}: {column}")
+                    validity.append(row[column] == "1")
+                valid = torch.tensor(validity, dtype=torch.bool)
+                if not torch.isfinite(values).all() or not ((0 <= values) & (values <= 1)).all():
+                    raise ValueError(f"AU intensity outside [0, 1] at line {line}")
+                if (values[~valid] != 0).any():
+                    raise ValueError(f"Invalid AU channels must be zero at line {line}")
+                self._records[sample_id] = (values, valid)
 
     def get(self, sample_id):
-        values, valid = self._records.get(sample_id, (torch.zeros(len(AU_IDS)), False))
-        return values.clone(), valid
+        values, valid = self._records.get(
+            sample_id,
+            (torch.zeros(len(AU_IDS)), torch.zeros(len(AU_IDS), dtype=torch.bool)),
+        )
+        return values.clone(), valid.clone()
 
 
 def heatmaps_to_masks(heatmaps, *, peak_threshold=0.8, grid=7, epsilon=1.0e-8):
@@ -216,19 +221,31 @@ def build_au_mask(landmarks, image_size, *, grid=7):
 
 def compute_guidance(target_p, source_p, target_m, source_m, valid_pairs):
     """Return guidance with target queries in rows and source keys in columns."""
+    if valid_pairs.shape == target_p.shape:
+        target_p = target_p * valid_pairs.to(target_p.dtype)
+        source_p = source_p * valid_pairs.to(source_p.dtype)
+        pair_valid = valid_pairs.any(dim=1)
+    elif valid_pairs.shape == target_p.shape[:1]:
+        pair_valid = valid_pairs
+    else:
+        raise ValueError("AU pair validity must have shape [B] or [B, 12]")
     target_a = target_m * target_p[:, None, :]
     source_a = source_m * source_p[:, None, :]
     guidance = target_a @ source_a.transpose(-2, -1) / len(AU_IDS)
-    return guidance * valid_pairs[:, None, None].to(guidance.dtype)
+    return guidance * pair_valid[:, None, None].to(guidance.dtype)
 
 
 def shuffle_valid_au(values, valid, *, generator=None):
-    """Shuffle only valid rows and report how many rows moved."""
-    indices = torch.nonzero(valid, as_tuple=False).flatten()
-    if len(indices) < 2:
-        return values, 0
-    permutation = indices[torch.randperm(len(indices), generator=generator)]
+    """Shuffle each AU among its valid rows and report changed channels."""
+    if values.shape != valid.shape or values.ndim != 2:
+        raise ValueError("AU values and validity must have shape [B, 12]")
     shuffled = values.clone()
-    shuffled[indices] = values[permutation]
-    changed = (shuffled[indices] != values[indices]).any(dim=1)
-    return shuffled, int(changed.sum())
+    changed = 0
+    for channel in range(values.shape[1]):
+        indices = torch.nonzero(valid[:, channel], as_tuple=False).flatten()
+        if len(indices) < 2:
+            continue
+        permutation = indices[torch.randperm(len(indices), generator=generator)]
+        shuffled[indices, channel] = values[permutation, channel]
+        changed += int((shuffled[indices, channel] != values[indices, channel]).sum())
+    return shuffled, changed

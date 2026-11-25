@@ -48,6 +48,10 @@ class SelfTrainingResampler:
         confidence_threshold=0.95,
         au_cache=None,
         au_python=None,
+        au_selection=None,
+        au_scale_stats=None,
+        opengraph_root=None,
+        opengraph_checkpoint=None,
         spatial_cache=None,
         spatial_mode="landmark",
         heatmap_python=None,
@@ -79,10 +83,29 @@ class SelfTrainingResampler:
         self.source_sampling_replacement = source_sampling_replacement
         self.au_cache = Path(au_cache).resolve() if au_cache is not None else None
         self.au_python = Path(au_python).absolute() if au_python is not None else None
-        if (self.au_cache is None) != (self.au_python is None):
-            raise ValueError("au_cache and au_python must be configured together")
+        self.au_selection = Path(au_selection).resolve() if au_selection is not None else None
+        self.au_scale_stats = Path(au_scale_stats).resolve() if au_scale_stats is not None else None
+        self.opengraph_root = Path(opengraph_root).resolve() if opengraph_root is not None else None
+        self.opengraph_checkpoint = (
+            Path(opengraph_checkpoint).resolve() if opengraph_checkpoint is not None else None
+        )
+        au_values = (
+            self.au_cache,
+            self.au_python,
+            self.au_selection,
+            self.au_scale_stats,
+            self.opengraph_root,
+            self.opengraph_checkpoint,
+        )
+        if any(value is None for value in au_values) and any(value is not None for value in au_values):
+            raise ValueError("Hybrid AU extraction requires cache, Python, selection, scales, OpenGraphAU root, and checkpoint")
         if self.au_python is not None and not self.au_python.is_file():
-            raise FileNotFoundError(f"LibreFace Python executable not found: {self.au_python}")
+            raise FileNotFoundError(f"AU Python executable not found: {self.au_python}")
+        for path in (self.au_selection, self.au_scale_stats, self.opengraph_checkpoint):
+            if path is not None and not path.is_file():
+                raise FileNotFoundError(f"Hybrid AU input not found: {path}")
+        if self.opengraph_root is not None and not self.opengraph_root.is_dir():
+            raise FileNotFoundError(f"OpenGraphAU root not found: {self.opengraph_root}")
         if spatial_mode not in {"landmark", "heatmap"}:
             raise ValueError("spatial_mode must be landmark or heatmap")
         if peak_threshold < 0:
@@ -283,7 +306,7 @@ class SelfTrainingResampler:
                 rows.append(row)
         created = sum(row["round_id"] == round_id for row in rows)
         if self.au_cache is not None and created:
-            extractor = Path(__file__).resolve().parents[3] / "scripts" / "extract_au_cache.py"
+            extractor = Path(__file__).resolve().parents[3] / "scripts" / "extract_hybrid_au_cache.py"
             subprocess.run(
                 [
                     str(self.au_python),
@@ -292,6 +315,16 @@ class SelfTrainingResampler:
                     str(self.manifest_path),
                     "--output",
                     str(self.au_cache),
+                    "--selection",
+                    str(self.au_selection),
+                    "--scale-stats",
+                    str(self.au_scale_stats),
+                    "--opengraph-root",
+                    str(self.opengraph_root),
+                    "--checkpoint",
+                    str(self.opengraph_checkpoint),
+                    "--device",
+                    str(self.device),
                 ],
                 check=True,
             )

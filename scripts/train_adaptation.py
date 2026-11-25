@@ -31,6 +31,11 @@ def parse_args():
     parser.add_argument("--source-au-cache", type=Path)
     parser.add_argument("--target-au-cache", type=Path)
     parser.add_argument("--au-python", type=Path, default=Path(".venv-au/bin/python"))
+    parser.add_argument("--au-selection", type=Path)
+    parser.add_argument("--au-scale-stats", type=Path)
+    parser.add_argument("--au-calibration", type=Path)
+    parser.add_argument("--opengraph-root", type=Path)
+    parser.add_argument("--opengraph-checkpoint", type=Path)
     parser.add_argument("--source-heatmap-cache", type=Path)
     parser.add_argument("--target-heatmap-cache", type=Path)
     parser.add_argument(
@@ -194,6 +199,8 @@ def prepare_run_files(output, config, source_au_cache=None, *, resume=False):
     if source_au_cache is None:
         return None
     working_cache = output / "source_au_cache.csv"
+    working_metadata = output / "source_au_cache.json"
+    source_metadata = Path(source_au_cache).with_suffix(".json")
     if resume:
         if not working_cache.is_file():
             raise FileNotFoundError(f"Run source AU cache is missing: {working_cache}")
@@ -201,6 +208,8 @@ def prepare_run_files(output, config, source_au_cache=None, *, resume=False):
         if working_cache.exists():
             raise FileExistsError(f"Run source AU cache already exists: {working_cache}")
         shutil.copy2(source_au_cache, working_cache)
+        if source_metadata.is_file():
+            shutil.copy2(source_metadata, working_metadata)
     return working_cache
 
 
@@ -221,7 +230,14 @@ def prepare_spatial_run_cache(output, source_cache=None, *, resume=False):
 
 def run(args):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    config = validate_config(yaml.safe_load(args.config.read_text()))
+    raw_config = yaml.safe_load(args.config.read_text())
+    calibration_path = getattr(args, "au_calibration", None)
+    if calibration_path is not None:
+        calibration = json.loads(calibration_path.read_text())
+        if calibration.get("au_order") != [1, 2, 4, 5, 6, 9, 12, 15, 17, 20, 25, 26]:
+            raise ValueError("Hybrid AU calibration has an unexpected AU order")
+        raw_config.setdefault("au_alignment", {})["q_c"] = calibration.get("q_c")
+    config = validate_config(raw_config)
     training = config["training"]
     seed = training["seed"]
     random.seed(seed)
@@ -247,6 +263,17 @@ def run(args):
     au_python = getattr(args, "au_python", Path(".venv-au/bin/python"))
     if au_enabled and (original_source_au_cache is None or target_au_cache is None):
         raise ValueError("AU modes require --source-au-cache and --target-au-cache")
+    hybrid_inputs = (
+        getattr(args, "au_selection", None),
+        getattr(args, "au_scale_stats", None),
+        getattr(args, "opengraph_root", None),
+        getattr(args, "opengraph_checkpoint", None),
+    )
+    if au_enabled and training["str_epochs"] and any(value is None for value in hybrid_inputs):
+        raise ValueError(
+            "AU modes require --au-selection, --au-scale-stats, --opengraph-root, "
+            "and --opengraph-checkpoint for STR"
+        )
     heatmap_enabled = spatial["mode"] == "heatmap"
     original_source_spatial_cache = getattr(args, "source_heatmap_cache", None)
     target_spatial_cache = getattr(args, "target_heatmap_cache", None)
@@ -399,8 +426,24 @@ def run(args):
         num_workers=training["num_workers"],
         num_classes=len(CLASSES),
         confidence_threshold=config["str"]["confidence_threshold"],
-        au_cache=source_au_cache if au_enabled else None,
-        au_python=au_python if au_enabled else None,
+        au_cache=source_au_cache if au_enabled and training["str_epochs"] else None,
+        au_python=au_python if au_enabled and training["str_epochs"] else None,
+        au_selection=(
+            getattr(args, "au_selection", None)
+            if au_enabled and training["str_epochs"] else None
+        ),
+        au_scale_stats=(
+            getattr(args, "au_scale_stats", None)
+            if au_enabled and training["str_epochs"] else None
+        ),
+        opengraph_root=(
+            getattr(args, "opengraph_root", None)
+            if au_enabled and training["str_epochs"] else None
+        ),
+        opengraph_checkpoint=(
+            getattr(args, "opengraph_checkpoint", None)
+            if au_enabled and training["str_epochs"] else None
+        ),
         spatial_cache=source_spatial_cache if heatmap_enabled else None,
         spatial_mode=spatial["mode"],
         heatmap_python=heatmap_python if heatmap_enabled else None,
