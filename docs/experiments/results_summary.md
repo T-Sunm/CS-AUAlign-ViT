@@ -19,6 +19,7 @@ E0.
 | E1 — AU attention | 7 | 64,35% | 42,77% | 43,67% | 62,43% |
 | **E2 — AU alignment** | 12 | **65,86%** | 44,58% | 44,25% | 64,21% |
 | E3 — AU attention + AU alignment | 21 | 65,65% | 44,01% | 43,83% | 63,80% |
+| E3 — Hybrid AU (Py-Feat/OpenGraphAU) | 15 | 64,57% | 44,54% | 44,20% | 62,90% |
 | E3-no-STR | 34 | 65,78% | 44,12% | 43,39% | 63,81% |
 | E4 — AU alignment shuffled | 16 | 65,64% | 44,82% | 44,07% | 64,50% |
 | E5 — AU attention shuffled | — | Chưa có | Chưa có | Chưa có | Chưa có |
@@ -37,6 +38,7 @@ Các giá trị dưới đây là điểm phần trăm.
 | E1 | +0,68 | −0,21 | −0,53 | +0,16 |
 | **E2** | **+2,20** | +1,60 | +0,05 | +1,94 |
 | E3 | +1,98 | +1,03 | −0,37 | +1,52 |
+| E3 — Hybrid AU | +0,90 | +1,56 | +0,00 | +0,63 |
 | E3-no-STR | +2,11 | +1,14 | −0,81 | +1,54 |
 | E4 | +1,97 | +1,84 | −0,13 | +2,22 |
 | G1 cũ | +0,50 | +1,63 | −1,28 | +0,84 |
@@ -97,6 +99,12 @@ E3-no-STR cao hơn E3 0,12 điểm phần trăm accuracy, nhưng thấp hơn 0,4
 macro-F1. Checkpoint E3 được chọn ở epoch 21, trước đợt STR đầu tiên tại epoch
 25, nên phép so sánh này không phải hai checkpoint cùng epoch chỉ khác STR.
 
+E3 Hybrid AU dùng vector AU chọn theo từng kênh từ Py-Feat/OpenGraphAU. So với
+E3 dùng LibreFace, accuracy thấp hơn 1,08 điểm phần trăm, balanced accuracy
+cao hơn 0,53 điểm, macro-F1 cao hơn 0,37 điểm, còn weighted-F1 thấp hơn 0,90
+điểm. Kết quả hybrid chưa cải thiện đồng đều và được giữ thành một run riêng,
+không thay thế kết quả E3 LibreFace trong bảng.
+
 ## Khác biệt protocol cần ghi nhận
 
 | Nhóm run | Batch size | Training horizon | Tiêu chí chọn checkpoint |
@@ -104,6 +112,7 @@ macro-F1. Checkpoint E3 được chọn ở epoch 21, trước đợt STR đầu
 | E0 | 64 | 256 epoch | Validation accuracy |
 | E1, E2 | 45 | 100 epoch | Validation accuracy |
 | E3, E3-no-STR, E4 | 64 | 100 epoch | Validation accuracy |
+| E3 Hybrid AU | 64 | 100 epoch | Validation accuracy |
 | G1 cũ, G1 bỏ peak gate | 64 | 100 epoch | Validation accuracy |
 
 Chênh lệch giữa các run không chỉ phản ánh thành phần AU. E0 dùng horizon dài
@@ -118,6 +127,7 @@ một seed.
 | E1 | `runs/adaptation/e1_attention-100epochs-seed42-bs45/expw_test.json` |
 | E2 | `runs/adaptation/e2_alignment-100epochs-seed42-bs45/expw_test.json` |
 | E3 | `runs/adaptation/e3-both-100epochs-seed42/expw_test.json` |
+| E3 Hybrid AU | `runs/adaptation/e3-hybrid-au-100epochs-seed42/expw_test.json` |
 | E3-no-STR | `runs/adaptation/e3-both-no-str-100epochs-seed42/expw_test.json` |
 | E4 | `runs/adaptation/e4_alignment_shuffled-100epochs-seed42-bs64/expw_test.json` |
 | E5 | Chưa có test artifact |

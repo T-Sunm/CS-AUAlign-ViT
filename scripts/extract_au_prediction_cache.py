@@ -115,9 +115,14 @@ def chunks(rows, size):
 
 
 def extract_pyfeat(rows, records, args):
+    import torch
     from feat import Detector
 
-    detector = Detector(au_model="xgb", device=args.device)
+    device = args.device
+    if device.startswith("cuda:"):
+        torch.cuda.set_device(torch.device(device))
+        device = "cuda"
+    detector = Detector(au_model="xgb", device=device)
     source_columns = {column: f"AU{int(column[2:]):02d}" for column in PYFEAT_AUS}
     for index, batch in enumerate(chunks(rows, args.batch_size), start=1):
         paths = [row["image_path"] for row in batch]
