@@ -358,6 +358,7 @@ dependencies = [
     { name = "scikit-learn" },
     { name = "torch" },
     { name = "torchvision" },
+    { name = "tqdm" },
 ]
 
 [package.optional-dependencies]
@@ -385,6 +386,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.5,<2" },
     { name = "torch", specifier = ">=2.2,<=2.3" },
     { name = "torchvision", specifier = ">=0.17,<=0.18" },
+    { name = "tqdm", specifier = ">=4.66,<5" },
 ]
 provides-extras = ["preprocess"]
 

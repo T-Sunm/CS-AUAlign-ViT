@@ -1,7 +1,8 @@
-"""Diagnose whether LibreFace AU-expression relations transfer to ExpW train.
+"""Diagnose whether AU-expression relations transfer to ExpW train.
 
 The script trains on RAF-DB labels, selects every hyperparameter on a grouped
 RAF-DB validation fold, and uses ExpW train labels only for final diagnostics.
+Hybrid AU caches are the default; the historical LibreFace format is explicit.
 Image prediction CSVs must contain ``sample_id`` plus one ``prob_<class>``
 column for every class in ``CLASSES``.
 """
@@ -19,7 +20,7 @@ import torch
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import confusion_matrix
 
-from cs_aualign_vit.data.au_guidance import AU_COLUMNS
+from cs_aualign_vit.data.au_guidance import AU_COLUMNS, AU_VALID_COLUMNS
 from cs_aualign_vit.data.manifests import CLASSES, read_jsonl, validate_rows, write_json
 from cs_aualign_vit.training.evaluation import metrics_from_confusion
 from cs_aualign_vit.training.source_pretraining import (
@@ -35,6 +36,7 @@ PROBABILITY_COLUMNS = tuple(f"prob_{name}" for name in CLASSES)
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--au-format", choices=("hybrid", "libreface"), default="hybrid")
     parser.add_argument("--source-manifest", required=True, type=Path)
     parser.add_argument("--target-manifest", required=True, type=Path)
     parser.add_argument("--source-checkpoint", required=True, type=Path)
@@ -67,11 +69,12 @@ def manifest_rows(path, dataset, split):
     return rows
 
 
-def read_au_cache(path):
+def read_au_cache(path, au_format="hybrid"):
     records = {}
     with Path(path).open(newline="") as stream:
         reader = csv.DictReader(stream)
-        required = {"sample_id", "status", *AU_COLUMNS}
+        required = ({"sample_id", *AU_COLUMNS, *AU_VALID_COLUMNS}
+                    if au_format == "hybrid" else {"sample_id", "status", *AU_COLUMNS})
         missing = required - set(reader.fieldnames or ())
         if missing:
             raise ValueError(f"AU cache is missing columns: {sorted(missing)}")
@@ -79,19 +82,42 @@ def read_au_cache(path):
             sample_id = row["sample_id"]
             if not sample_id or sample_id in records:
                 raise ValueError(f"Invalid or duplicate AU sample_id at line {line}")
-            if row["status"] == "failed":
-                records[sample_id] = None
-                continue
-            if row["status"] != "success":
-                raise ValueError(f"Invalid AU status at line {line}: {row['status']!r}")
+            if au_format == "hybrid":
+                validity = [row[column] for column in AU_VALID_COLUMNS]
+                if any(value not in {"0", "1"} for value in validity):
+                    raise ValueError(f"Invalid hybrid AU validity at line {line}")
+                if "0" in validity:
+                    records[sample_id] = None
+                    continue
+            else:
+                if row["status"] == "failed":
+                    records[sample_id] = None
+                    continue
+                if row["status"] != "success":
+                    raise ValueError(f"Invalid AU status at line {line}: {row['status']!r}")
             try:
-                values = np.asarray([float(row[column]) for column in AU_COLUMNS]) / 5.0
+                values = np.asarray([float(row[column]) for column in AU_COLUMNS])
             except ValueError as error:
                 raise ValueError(f"Non-numeric AU value at line {line}") from error
+            if au_format == "libreface":
+                values = values / 5.0
             if not np.isfinite(values).all() or ((values < 0) | (values > 1)).any():
-                raise ValueError(f"AU intensity outside [0, 5] at line {line}")
+                raise ValueError(f"Normalized AU intensity outside [0, 1] at line {line}")
             records[sample_id] = values
     return records
+
+
+def validate_hybrid_cache_provenance(paths):
+    reference = None
+    for path in paths:
+        metadata = json.loads(Path(path).with_suffix(".json").read_text())
+        identity = (metadata.get("au_order"), metadata.get("selection"), metadata.get("scales"))
+        if not all(identity):
+            raise ValueError(f"Incomplete hybrid AU metadata: {path}")
+        if reference is None:
+            reference = identity
+        elif identity != reference:
+            raise ValueError("Hybrid AU caches use different detector selections or scales")
 
 
 def read_image_predictions(path):
@@ -349,9 +375,13 @@ def run(args):
     source_rows = manifest_rows(args.source_manifest, "raf_db", "train")
     source_test_rows = manifest_rows(args.source_manifest, "raf_db", "test")
     target_rows = manifest_rows(args.target_manifest, "expw", "train")
-    source_au = read_au_cache(args.source_au_cache)
-    source_test_au = read_au_cache(args.source_test_au_cache)
-    target_au = read_au_cache(args.target_au_cache)
+    if args.au_format == "hybrid":
+        validate_hybrid_cache_provenance((
+            args.source_au_cache, args.source_test_au_cache, args.target_au_cache
+        ))
+    source_au = read_au_cache(args.source_au_cache, args.au_format)
+    source_test_au = read_au_cache(args.source_test_au_cache, args.au_format)
+    target_au = read_au_cache(args.target_au_cache, args.au_format)
     for path, domain, split in (
         (args.source_image_predictions, "source", "train"),
         (args.source_test_image_predictions, "source", "test"),
@@ -416,6 +446,7 @@ def run(args):
     target_mean, target_scale = statistics(target["x"])
     report = {
         "protocol": {
+            "au_format": args.au_format,
             "classes": list(CLASSES),
             "au_columns": list(AU_COLUMNS),
             "image_checkpoint_kind": "source_only",
@@ -511,6 +542,7 @@ def run(args):
     write_json(
         args.output / "resolved_config.json",
         {
+            "au_format": args.au_format,
             "source_split_seed": seed,
             "source_validation_ratio": validation_ratio,
             "regularization_grid": list(CS),

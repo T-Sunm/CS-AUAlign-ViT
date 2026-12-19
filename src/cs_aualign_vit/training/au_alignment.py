@@ -22,6 +22,17 @@ class AUAlignmentResult:
 
 
 def _domain_statistics(tokens, intensities, masks, au_valid, spatial_valid, tau_mask, epsilon):
+    region_features, weights = region_features_and_weights(
+        tokens, intensities, masks, au_valid, spatial_valid, tau_mask, epsilon
+    )
+    weight_sums = weights.sum(dim=0)
+    centroids = torch.einsum("bc,bcd->cd", weights, region_features)
+    centroids = centroids / (weight_sums[:, None] + epsilon)
+    n_eff = weight_sums.square() / (weights.square().sum(dim=0) + epsilon)
+    return region_features, centroids, n_eff, weight_sums
+
+
+def region_features_and_weights(tokens, intensities, masks, au_valid, spatial_valid, tau_mask, epsilon):
     if tokens.ndim != 3 or tokens.shape[1] != 49:
         raise ValueError("Native tokens must have shape [B, 49, D]")
     batch = tokens.shape[0]
@@ -50,11 +61,7 @@ def _domain_statistics(tokens, intensities, masks, au_valid, spatial_valid, tau_
         & (mask_mass >= tau_mask)
     )
     weights = values * valid.to(values.dtype)
-    weight_sums = weights.sum(dim=0)
-    centroids = torch.einsum("bc,bcd->cd", weights, region_features)
-    centroids = centroids / (weight_sums[:, None] + epsilon)
-    n_eff = weight_sums.square() / (weights.square().sum(dim=0) + epsilon)
-    return region_features, centroids, n_eff, weight_sums
+    return region_features, weights
 
 
 def compute_au_alignment(

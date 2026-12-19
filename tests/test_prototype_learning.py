@@ -104,6 +104,22 @@ def test_each_term_has_its_own_denominator():
     assert torch.allclose(result.l_s2t, 1 + 2 * C)
 
 
+def test_fresh_sample_halves_only_pseudo_label_terms_without_renormalizing():
+    features = feature_bundle(torch.tensor([[2.0, 0.0], [0.0, 2.0]]))
+    labels = torch.tensor([0, 1])
+    mask = torch.tensor([True, True])
+    baseline = compute_prototype_losses(features, banks(), labels, labels, mask, num_classes=2)
+    weighted = compute_prototype_losses(
+        features, banks(), labels, labels, mask, num_classes=2,
+        sample_weights=torch.tensor([1.0, 0.5]),
+    )
+    for name in ("t", "t2s_native", "s2t_cross"):
+        assert torch.allclose(weighted.terms[name], baseline.terms[name] * 0.75)
+    for name in ("s", "t2s_cross", "s2t_native"):
+        assert torch.allclose(weighted.terms[name], baseline.terms[name])
+    assert weighted.num_trusted == 2
+
+
 def test_empty_trusted_set_returns_graph_connected_zeros():
     tensors = [torch.randn(2, 2, requires_grad=True) for _ in range(4)]
     features = feature_bundle(tensors[0], tensors[1], tensors[2], tensors[3])

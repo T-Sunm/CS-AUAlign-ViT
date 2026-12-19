@@ -167,6 +167,18 @@ def test_training_run_uses_target_epoch_refreshes_and_round_trips_checkpoint(tmp
     assert resumed.run() == []
 
 
+def test_stop_epoch_preserves_scheduler_horizon_and_can_resume(tmp_path):
+    trainer = build_trainer(tmp_path)
+    assert [row["epoch"] for row in trainer.run(stop_epoch=1)] == [1]
+    assert trainer.completed_epoch == 1
+    assert trainer.scheduler.T_max == 2
+
+    resumed = build_trainer(tmp_path)
+    resumed.load_checkpoint()
+    assert [row["epoch"] for row in resumed.run(stop_epoch=2)] == [2]
+    assert resumed.completed_epoch == 2
+
+
 def test_resume_keeps_target_supervision_on_cpu_for_cuda_training(tmp_path):
     trainer = build_trainer(tmp_path)
     trainer.supervision = make_supervision(trainer.target_sample_ids)
@@ -291,7 +303,10 @@ def test_dynamic_shuffled_builds_guidance_from_paired_metadata(tmp_path):
     assert metrics["au_nonzero_pair_ratio"] == 0.5
     assert not model.last_guidance[1].count_nonzero()
     assert metrics["au_source_spatial_missing_ratio"] == 0.5
-    assert metrics["au_shuffled_ratio"] in {0, 0.5, 1}
+    ratio = metrics["au_shuffled_ratio"]
+    channels = source_batch[2]["au"].shape[1] + target_batch[2]["au"].shape[1]
+    assert 0 <= ratio <= 1
+    assert ratio * channels == pytest.approx(round(ratio * channels))
 
 
 def build_aligned_trainer(tmp_path, *, eta=0.1, mode="normal", au_mode="off"):
@@ -410,10 +425,11 @@ def test_alignment_shuffle_does_not_change_attention_metadata(tmp_path, monkeypa
     real_alignment = adaptation_module.compute_au_alignment
 
     def reverse_valid(values, valid, *, generator=None):
-        indices = torch.nonzero(valid, as_tuple=False).flatten()
         shuffled = values.clone()
-        shuffled[indices] = values[indices.flip(0)]
-        return shuffled, len(indices)
+        for channel in range(values.shape[1]):
+            indices = torch.nonzero(valid[:, channel], as_tuple=False).flatten()
+            shuffled[indices, channel] = values[indices.flip(0), channel]
+        return shuffled, int((shuffled != values).sum())
 
     def capture_alignment(source_tokens, target_tokens, source_au, target_au, **options):
         observed["source"] = source_au["au"].clone()

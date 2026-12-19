@@ -31,7 +31,7 @@ def run(args):
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
     state = torch.load(args.checkpoint, map_location=device, weights_only=True)
-    if state.get("schema_version") != ADAPTATION_CHECKPOINT_VERSION:
+    if state.get("schema_version") not in {3, ADAPTATION_CHECKPOINT_VERSION}:
         raise ValueError("Unsupported adaptation checkpoint schema")
     if not state.get("boundary_completed"):
         raise ValueError("Evaluation requires a completed adaptation boundary")

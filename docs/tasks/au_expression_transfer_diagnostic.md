@@ -100,6 +100,7 @@ Run the diagnostic:
 
 ```bash
 uv run --python 3.12 python scripts/audit_au_expression_transfer.py \
+  --au-format libreface \
   --source-manifest data/processed/raf-v5-deduplicated/processed.jsonl \
   --target-manifest /home/minhvduc/FER-DomainAdaptation/CS-AUAlign-ViT/data/processed/expw-v1/processed.jsonl \
   --source-checkpoint runs/source-pretraining-val/best.pt \

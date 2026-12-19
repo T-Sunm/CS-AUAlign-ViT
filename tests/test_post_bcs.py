@@ -58,6 +58,17 @@ def test_checkpoint_mapping_preserves_native_source_and_target_paths(tmp_path):
     assert model.source_norm.weight.data_ptr() != model.target_norm.weight.data_ptr()
 
 
+def test_source_only_tokens_match_paired_native_tokens_in_eval(tmp_path):
+    path, _ = source_checkpoint(tmp_path)
+    model = POSTBCSModel.from_source_checkpoint(path).eval()
+    source = torch.randn(1, 3, 224, 224)
+    target = torch.randn_like(source)
+    with torch.no_grad():
+        source_only = model.forward_source_native_tokens(source)
+        paired = model.forward_features(source, target).source_native_tokens
+    assert torch.allclose(source_only, paired, atol=1e-6, rtol=1e-5)
+
+
 def test_bcs_directions_keep_native_independence_and_cross_gradients():
     pretrained_block = swin_t(weights=None).features[7][1]
     block = BCSBlock(pretrained_block).eval()

@@ -18,13 +18,14 @@ from cs_aualign_vit.data.au_guidance import (
 )
 from cs_aualign_vit.data.manifests import CLASSES, sha256
 from cs_aualign_vit.training.au_alignment import compute_au_alignment
+from cs_aualign_vit.training.au_class_prototypes import compute_class_au_loss, refresh_source_au_prototypes
 from cs_aualign_vit.training.prototype_learning import compute_prototype_losses
 from cs_aualign_vit.training.target_supervision import (
     TargetSupervision,
     refresh_target_supervision,
 )
 
-ADAPTATION_CHECKPOINT_VERSION = 3
+ADAPTATION_CHECKPOINT_VERSION = 4
 LOGGER = logging.getLogger(__name__)
 
 
@@ -33,6 +34,7 @@ class AdaptationConfig:
     seed: int = 42
     max_epochs: int = 256
     kmeans_interval: int = 10
+    fresh_pseudo_label_weight: float = 1.0
     str_epochs: tuple[int, ...] = tuple(range(25, 251, 25))
     alpha: float = 1.0
     beta: float = 0.5
@@ -44,6 +46,9 @@ class AdaptationConfig:
     au_lambda_learning_rate: float = 0.01
     au_alignment_enabled: bool = False
     au_alignment_mode: str = "normal"
+    au_alignment_objective: str = "batch_centroid"
+    au_alignment_prototype_n_eff_min: float | None = None
+    au_alignment_eta_class: float | None = None
     au_alignment_tau_mask: float | None = None
     au_alignment_n_eff_min: float | None = None
     au_alignment_q_c: tuple[float, ...] | None = None
@@ -59,6 +64,12 @@ class AdaptationConfig:
     def __post_init__(self):
         if self.max_epochs < 1 or self.kmeans_interval < 1 or self.num_classes < 1:
             raise ValueError("Epoch counts, kmeans_interval and num_classes must be positive")
+        if (
+            type(self.fresh_pseudo_label_weight) not in (int, float)
+            or not math.isfinite(self.fresh_pseudo_label_weight)
+            or not 0 < self.fresh_pseudo_label_weight <= 1
+        ):
+            raise ValueError("fresh_pseudo_label_weight must be in (0, 1]")
         if any(epoch < 1 or epoch > self.max_epochs for epoch in self.str_epochs):
             raise ValueError("STR epochs must be inside the adaptation horizon")
         if tuple(sorted(set(self.str_epochs))) != self.str_epochs:
@@ -71,6 +82,8 @@ class AdaptationConfig:
             raise ValueError("au_alignment_enabled must be boolean")
         if self.au_alignment_mode not in {"normal", "shuffled"}:
             raise ValueError("au_alignment_mode must be normal or shuffled")
+        if self.au_alignment_objective not in {"batch_centroid", "source_class_prototype"}:
+            raise ValueError("Invalid au_alignment_objective")
         if self.au_spatial_mode not in {"landmark", "heatmap"}:
             raise ValueError("au_spatial_mode must be landmark or heatmap")
         if self.au_spatial_peak_threshold < 0:
@@ -84,13 +97,18 @@ class AdaptationConfig:
         if self.au_alignment_r_target <= 0:
             raise ValueError("AU alignment r_target must be positive")
         if self.au_alignment_enabled:
+            class_objective = self.au_alignment_objective == "source_class_prototype"
+            if class_objective and self.au_alignment_mode != "normal":
+                raise ValueError("Class AU alignment requires normal mode")
             values = (
                 self.au_alignment_tau_mask,
-                self.au_alignment_n_eff_min,
-                self.au_alignment_eta,
+                self.au_alignment_prototype_n_eff_min if class_objective else self.au_alignment_n_eff_min,
+                self.au_alignment_eta_class if class_objective else self.au_alignment_eta,
             )
             if any(value is None or not math.isfinite(value) or value < 0 for value in values):
                 raise ValueError("Enabled AU alignment requires non-negative calibrated values")
+            if class_objective and self.au_alignment_prototype_n_eff_min <= 0:
+                raise ValueError("prototype_n_eff_min must be positive")
             if (
                 self.au_alignment_q_c is None
                 or len(self.au_alignment_q_c) != 12
@@ -111,6 +129,8 @@ class AdaptationTrainer:
         optimizer,
         scheduler,
         source_loader,
+        source_prototype_loader=None,
+        source_prototype_manifest=None,
         target_loader,
         target_feature_loader,
         target_sample_ids,
@@ -132,6 +152,9 @@ class AdaptationTrainer:
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.source_loader = source_loader
+        self.source_prototype_loader = source_prototype_loader
+        self.source_prototype_manifest = Path(source_prototype_manifest).resolve() if source_prototype_manifest else None
+        self.source_au_bank = None
         source_dataset = source_loader.dataset
         if isinstance(source_dataset, ConcatDataset):
             source_dataset = source_dataset.datasets[0]
@@ -169,6 +192,9 @@ class AdaptationTrainer:
             raise ValueError("AMP requires a CUDA device and GradScaler")
         self._validate_loader(source_loader, "source")
         self._validate_loader(target_loader, "target")
+        if self.config.au_alignment_enabled and self.config.au_alignment_objective == "source_class_prototype":
+            if source_prototype_loader is None or self.source_prototype_manifest is None:
+                raise ValueError("Class AU alignment requires a source prototype loader and manifest")
         self._validate_optimizer()
         if not self.target_sample_ids or len(set(self.target_sample_ids)) != len(
             self.target_sample_ids
@@ -227,8 +253,22 @@ class AdaptationTrainer:
             self.target_sample_ids,
             epoch=epoch,
             num_classes=self.config.num_classes,
+            fresh_weight=self.config.fresh_pseudo_label_weight,
             previous=self.supervision,
         )
+        if self.config.au_alignment_enabled and self.config.au_alignment_objective == "source_class_prototype":
+            self.source_au_bank = refresh_source_au_prototypes(
+                self.model, self.source_prototype_loader, self.device,
+                num_classes=self.config.num_classes,
+                tau_mask=self.config.au_alignment_tau_mask,
+                n_eff_min=self.config.au_alignment_prototype_n_eff_min,
+                epsilon=self.config.au_alignment_epsilon,
+                epsilon_weight=self.config.au_alignment_epsilon_weight,
+                epoch=epoch, step=self.global_step,
+            )
+            LOGGER.info("source AU prototypes refreshed: epoch=%d samples=%d valid=%d/%d seconds=%.1f", epoch,
+                        self.source_au_bank["sample_count"], int(self.source_au_bank["valid"].sum()),
+                        self.source_au_bank["valid"].numel(), self.source_au_bank["refresh_seconds"])
         return self.supervision
 
     def train_step(self, source_batch, target_batch):
@@ -330,7 +370,7 @@ class AdaptationTrainer:
             )
         if len(source_images) != len(target_images):
             raise ValueError("Paired source and target batches must have the same size")
-        pseudo_labels, trusted_mask = self.supervision.lookup(list(sample_ids))
+        pseudo_labels, trusted_mask, sample_weights = self.supervision.lookup(list(sample_ids))
         source_images = source_images.to(self.device)
         source_labels = source_labels.to(self.device)
         target_images = target_images.to(self.device)
@@ -351,6 +391,7 @@ class AdaptationTrainer:
                 pseudo_labels,
                 trusted_mask,
                 num_classes=self.config.num_classes,
+                sample_weights=sample_weights,
             )
             adversarial_loss = self.adversarial_module(
                 features.source_features, features.target_features
@@ -364,23 +405,35 @@ class AdaptationTrainer:
                 + self.config.gamma * adversarial_loss
             )
             alignment = None
+            class_metrics = {}
             if self.config.au_alignment_enabled:
                 if features.source_native_tokens is None or features.target_native_tokens is None:
                     raise RuntimeError("AU alignment requires source and target native tokens")
-                alignment = compute_au_alignment(
-                    features.source_native_tokens,
-                    features.target_native_tokens,
-                    alignment_source_au,
-                    alignment_target_au,
-                    tau_mask=self.config.au_alignment_tau_mask,
-                    n_eff_min=self.config.au_alignment_n_eff_min,
-                    q_c=self.config.au_alignment_q_c,
-                    epsilon=self.config.au_alignment_epsilon,
-                    epsilon_weight=self.config.au_alignment_epsilon_weight,
-                )
-            loss_local = alignment.loss if alignment is not None else loss_in * 0
+                if self.config.au_alignment_objective == "source_class_prototype":
+                    if self.source_au_bank is None:
+                        raise RuntimeError("Source AU prototypes must be refreshed before training")
+                    loss_local, class_metrics = compute_class_au_loss(
+                        features.target_native_tokens, alignment_target_au,
+                        pseudo_labels, trusted_mask, self.source_au_bank,
+                        tau_mask=self.config.au_alignment_tau_mask,
+                        q_c=self.config.au_alignment_q_c,
+                        epsilon=self.config.au_alignment_epsilon,
+                    )
+                else:
+                    alignment = compute_au_alignment(
+                        features.source_native_tokens, features.target_native_tokens,
+                        alignment_source_au, alignment_target_au,
+                        tau_mask=self.config.au_alignment_tau_mask,
+                        n_eff_min=self.config.au_alignment_n_eff_min,
+                        q_c=self.config.au_alignment_q_c,
+                        epsilon=self.config.au_alignment_epsilon,
+                        epsilon_weight=self.config.au_alignment_epsilon_weight,
+                    )
+                    loss_local = alignment.loss
+            else:
+                loss_local = loss_in * 0
             weighted_local = (
-                self.config.au_alignment_eta * loss_local
+                (self.config.au_alignment_eta_class if self.config.au_alignment_objective == "source_class_prototype" else self.config.au_alignment_eta) * loss_local
                 if self.config.au_alignment_enabled
                 else loss_local
             )
@@ -395,6 +448,17 @@ class AdaptationTrainer:
             self.optimizer.step()
         self.global_step += 1
         alignment_metrics = {}
+        if class_metrics:
+            alignment_metrics = {
+                "loss_au_class": float(loss_local.detach()),
+                "loss_au_class_weighted": float(weighted_local.detach()),
+                "au_class_weight_sum": class_metrics["weight_sum"],
+                "au_class_pair_count": class_metrics["pair_count"],
+                "au_class_sample_coverage": class_metrics["sample_coverage"],
+                **{f"au_class_contribution_{i}": value for i, value in enumerate(class_metrics["class_contribution"])},
+                **{f"au_class_loss_{i}": value for i, value in enumerate(class_metrics["class_loss"])},
+                **{f"au_class_numerator_{i}": value for i, value in enumerate(class_metrics["class_numerators"])},
+            }
         if alignment is not None:
             alignment_metrics = {
                 "loss_local": float(loss_local.detach()),
@@ -489,6 +553,24 @@ class AdaptationTrainer:
         if progress:
             sys.stdout.write("\n")
         result = {name: value / steps for name, value in totals.items()} | {"steps": steps}
+        if self.source_au_bank is not None:
+            bank = self.source_au_bank
+            result.update(
+                au_class_valid_count=int(bank["valid"].sum()),
+                au_class_n_eff=bank["n_eff"].tolist(),
+                au_class_weight_sums=bank["weight_sums"].tolist(),
+                au_class_mean_weights=bank["mean_weights"].tolist(),
+                au_class_refresh_epoch=bank["epoch"],
+                au_class_refresh_step=bank["step"],
+                au_class_source_count=bank["sample_count"],
+                au_class_refresh_seconds=bank["refresh_seconds"],
+            )
+            total_numerator = sum(totals.get(f"au_class_numerator_{i}", 0.0) for i in range(self.config.num_classes))
+            for index in range(self.config.num_classes):
+                result[f"au_class_epoch_contribution_{index}"] = (
+                    totals.get(f"au_class_numerator_{index}", 0.0) / total_numerator
+                    if total_numerator else 0.0
+                )
         result.update(
             source_dataset_class_counts=dataset_class_counts,
             source_sampled_class_counts=sampled_class_counts,
@@ -515,13 +597,16 @@ class AdaptationTrainer:
                 )
         return result
 
-    def run(self, on_epoch_end=None, *, progress=False):
+    def run(self, on_epoch_end=None, *, progress=False, stop_epoch=None):
+        stop_epoch = self.config.max_epochs if stop_epoch is None else stop_epoch
+        if type(stop_epoch) is not int or not self.completed_epoch <= stop_epoch <= self.config.max_epochs:
+            raise ValueError("stop_epoch must be between completed_epoch and max_epochs")
         if self.supervision is None:
             LOGGER.info("Refreshing target supervision at epoch 0")
             self.refresh_supervision(0)
         self._finish_pending_boundary()
         history = []
-        for epoch in range(self.completed_epoch + 1, self.config.max_epochs + 1):
+        for epoch in range(self.completed_epoch + 1, stop_epoch + 1):
             metrics = self.train_epoch(progress=progress)
             self.scheduler.step()
             self.completed_epoch = epoch
@@ -628,6 +713,8 @@ class AdaptationTrainer:
             "scheduler_state_dict": self.scheduler.state_dict(),
             "scaler_state_dict": self.scaler.state_dict() if self.scaler is not None else None,
             "target_supervision": self.supervision.state_dict(),
+            "source_au_bank": self.source_au_bank,
+            "source_prototype_manifest_identity": sha256(self.source_prototype_manifest) if self.source_prototype_manifest else None,
             "target_sample_ids": self.target_sample_ids,
             "config": asdict(self.config),
             "class_mapping": list(CLASSES[: self.config.num_classes]),
@@ -696,8 +783,10 @@ class AdaptationTrainer:
             raise FileNotFoundError(f"No adaptation checkpoint found for {self.checkpoint_path}")
         states = [torch.load(path, map_location="cpu", weights_only=True) for path in paths]
         state = max(states, key=lambda candidate: candidate.get("completed_epoch", -1))
-        if state.get("schema_version") != ADAPTATION_CHECKPOINT_VERSION:
+        if state.get("schema_version") not in {3, ADAPTATION_CHECKPOINT_VERSION}:
             raise ValueError("Unsupported adaptation checkpoint schema")
+        if state["schema_version"] == 3 and self.config.au_alignment_objective != "batch_centroid":
+            raise ValueError("Old checkpoint has no source AU prototype bank")
         if state.get("target_sample_ids") != self.target_sample_ids:
             raise ValueError("Saved target sample_ids differ from the adaptation dataset")
         saved_config = dict(state.get("config", {}))
@@ -707,6 +796,9 @@ class AdaptationTrainer:
         saved_config.setdefault("au_alignment_enabled", False)
         saved_config.setdefault("seed", 42)
         saved_config.setdefault("au_alignment_mode", "normal")
+        saved_config.setdefault("au_alignment_objective", "batch_centroid")
+        saved_config.setdefault("au_alignment_prototype_n_eff_min", None)
+        saved_config.setdefault("au_alignment_eta_class", None)
         saved_config.setdefault("au_alignment_tau_mask", None)
         saved_config.setdefault("au_alignment_n_eff_min", None)
         saved_config.setdefault("au_alignment_q_c", None)
@@ -718,8 +810,19 @@ class AdaptationTrainer:
         saved_config.setdefault("au_spatial_peak_threshold", 0.8)
         saved_config.setdefault("source_sampling_mode", "random")
         saved_config.setdefault("source_sampling_replacement", True)
+        saved_config.setdefault("fresh_pseudo_label_weight", 1.0)
         if saved_config != asdict(self.config):
             raise ValueError("Saved adaptation configuration differs from the current run")
+        if state.get("source_prototype_manifest_identity") != (sha256(self.source_prototype_manifest) if self.source_prototype_manifest else None):
+            raise ValueError("Saved source prototype manifest differs from this run")
+        bank = state.get("source_au_bank")
+        if self.config.au_alignment_enabled and self.config.au_alignment_objective == "source_class_prototype":
+            expected = (self.config.num_classes, 12)
+            fields = ("prototypes", "valid", "n_eff", "weight_sums", "mean_weights", "sample_count", "refresh_seconds", "epoch", "step")
+            if not isinstance(bank, dict) or any(name not in bank for name in fields) or bank["prototypes"].shape != (*expected, 768) or any(bank[name].shape != expected for name in ("valid", "n_eff", "weight_sums", "mean_weights")):
+                raise ValueError("Invalid source AU prototype snapshot")
+            if bank["epoch"] != state["target_supervision"]["epoch"] or bank["step"] > state["global_step"]:
+                raise ValueError("Source AU prototype snapshot is inconsistent")
         expected_au_identity = (
             {
                 "source": sha256(self.source_au_cache),
@@ -762,6 +865,7 @@ class AdaptationTrainer:
         self.supervision = TargetSupervision.from_state_dict(
             state["target_supervision"], self.target_sample_ids
         )
+        self.source_au_bank = bank
         self.completed_epoch = state["completed_epoch"]
         self.global_step = state["global_step"]
         self.boundary_completed = state["boundary_completed"]

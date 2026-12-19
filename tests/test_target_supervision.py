@@ -63,8 +63,9 @@ def test_refresh_assigns_classes_trust_and_lookup_without_gradients():
     assert result.pseudo_labels.tolist() == [0, 0, 1, 1]
     assert result.predicted_labels.tolist() == [0, 0, 1, 1]
     assert result.trusted_mask.tolist() == [True, True, True, True]
-    labels, mask = result.lookup(["target:3", "target:0"])
+    labels, mask, weights = result.lookup(["target:3", "target:0"])
     assert labels.tolist() == [1, 0] and mask.tolist() == [True, True]
+    assert weights.tolist() == [1.0, 1.0]
     assert not result.pseudo_labels.requires_grad
 
 
@@ -103,6 +104,41 @@ def test_snapshot_round_trip_and_diagnostics():
         TargetSupervision.from_state_dict(result.state_dict(), list(reversed(result.sample_ids)))
     metrics = target_supervision_diagnostics(result, [0, 1])
     assert metrics == {"pseudo_label_accuracy": 1.0, "trusted_accuracy": None}
+
+
+def test_fresh_labels_get_half_weight_for_one_refresh_cycle():
+    ids = [f"target:{index}" for index in range(4)]
+    previous = TargetSupervision(
+        pseudo_labels=torch.tensor([0, 1, 0, 0]),
+        predicted_labels=torch.tensor([0, 1, 0, 0]),
+        confidence=torch.ones(4),
+        trusted_mask=torch.tensor([True, False, True, True]),
+        sample_ids=ids,
+        epoch=0,
+    )
+    features = torch.tensor([[3.0, 0.0], [0.0, 3.0], [0.0, 3.0], [1.0, 0.0]])
+    current = refresh(features, torch.eye(2), ids, epoch=10, previous=previous,
+                      trust_threshold=0.8, fresh_weight=0.5)
+    assert current.trusted_mask.tolist() == [True, True, True, False]
+    assert current.loss_weights.tolist() == [1.0, 0.5, 0.5, 0.0]
+    assert torch.equal(current.previous_pseudo_labels, previous.pseudo_labels)
+    assert torch.equal(current.previous_trusted_mask, previous.trusted_mask)
+
+    stable = refresh(features, torch.eye(2), ids, epoch=20, previous=current,
+                     trust_threshold=0.8, fresh_weight=0.5)
+    assert stable.loss_weights.tolist() == [1.0, 1.0, 1.0, 0.0]
+    changed = features.clone()
+    changed[2] = torch.tensor([3.0, 0.0])
+    relabeled = refresh(changed, torch.eye(2), ids, epoch=20, previous=current,
+                        trust_threshold=0.8, fresh_weight=0.5)
+    assert relabeled.pseudo_labels[2] == 0
+    assert relabeled.loss_weights.tolist() == [1.0, 1.0, 0.5, 0.0]
+
+    restored = TargetSupervision.from_state_dict(current.state_dict(), ids)
+    assert torch.equal(restored.loss_weights, current.loss_weights)
+    legacy = {key: value for key, value in current.state_dict().items()
+              if key not in {"previous_pseudo_labels", "previous_trusted_mask", "loss_weights"}}
+    assert TargetSupervision.from_state_dict(legacy, ids).loss_weights.tolist() == [1, 1, 1, 0]
 
 
 @pytest.mark.parametrize(

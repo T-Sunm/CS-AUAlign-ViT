@@ -12,6 +12,8 @@ import torch
 import yaml
 
 from cs_aualign_vit.data.datasets import FaceDataset, build_loader, build_source_loader
+from cs_aualign_vit.data.au_guidance import AUCache, AUSpatialCache
+from cs_aualign_vit.data.transforms import GuidanceTransform
 from cs_aualign_vit.data.manifests import CLASSES
 from cs_aualign_vit.models import AdversarialAlignment, POSTBCSModel, PrototypeBanks
 from cs_aualign_vit.training import AdaptationConfig, AdaptationTrainer, evaluate_target
@@ -28,6 +30,7 @@ def parse_args():
     parser.add_argument("--config", type=Path, default=Path("configs/training/adaptation.yaml"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--stop-after-epoch", type=int)
     parser.add_argument("--source-au-cache", type=Path)
     parser.add_argument("--target-au-cache", type=Path)
     parser.add_argument("--au-python", type=Path, default=Path(".venv-au/bin/python"))
@@ -84,6 +87,9 @@ def validate_config(config):
     if any(not isinstance(config.get(section), dict) for section in sections):
         raise ValueError("Incomplete adaptation configuration")
     config["au_alignment"].setdefault("mode", "normal")
+    config["au_alignment"].setdefault("objective", "batch_centroid")
+    config["au_alignment"].setdefault("prototype_n_eff_min", None)
+    config["au_alignment"].setdefault("eta_class", None)
     required = {
         "training": {
             "max_epochs",
@@ -120,8 +126,12 @@ def validate_config(config):
     if any(required[name] - config[name].keys() for name in required):
         raise ValueError("Incomplete adaptation configuration")
     training = config["training"]
+    training.setdefault("fresh_pseudo_label_weight", 1.0)
     if training["batch_size"] < 1 or training["num_workers"] < 0:
         raise ValueError("batch_size must be positive and num_workers non-negative")
+    weight = training["fresh_pseudo_label_weight"]
+    if type(weight) not in (int, float) or not np.isfinite(weight) or not 0 < weight <= 1:
+        raise ValueError("training.fresh_pseudo_label_weight must be in (0, 1]")
     if type(training["amp"]) is not bool:
         raise ValueError("training.amp must be true or false")
     source_sampling = config["source_sampling"]
@@ -139,14 +149,21 @@ def validate_config(config):
         raise ValueError("au_alignment.enabled must be true or false")
     if alignment["mode"] not in {"normal", "shuffled"}:
         raise ValueError("au_alignment.mode must be normal or shuffled")
+    if alignment["objective"] not in {"batch_centroid", "source_class_prototype"}:
+        raise ValueError("Invalid au_alignment.objective")
     if alignment["epsilon"] <= 0 or alignment["epsilon_weight"] < 0:
         raise ValueError("Invalid AU alignment epsilons")
     if alignment["r_target"] <= 0:
         raise ValueError("au_alignment.r_target must be positive")
     if alignment["enabled"]:
-        calibrated = (alignment["tau_mask"], alignment["n_eff_min"], alignment["eta"])
+        class_objective = alignment["objective"] == "source_class_prototype"
+        if class_objective and alignment["mode"] != "normal":
+            raise ValueError("Class AU alignment requires normal mode")
+        calibrated = (alignment["tau_mask"], alignment["prototype_n_eff_min"] if class_objective else alignment["n_eff_min"], alignment["eta_class"] if class_objective else alignment["eta"])
         if any(value is None or not np.isfinite(value) or value < 0 for value in calibrated):
             raise ValueError("Enabled AU alignment requires calibrated thresholds and eta")
+        if class_objective and alignment["prototype_n_eff_min"] <= 0:
+            raise ValueError("prototype_n_eff_min must be positive")
         q_c = alignment["q_c"]
         if (
             not isinstance(q_c, list)
@@ -239,6 +256,9 @@ def run(args):
         raw_config.setdefault("au_alignment", {})["q_c"] = calibration.get("q_c")
     config = validate_config(raw_config)
     training = config["training"]
+    stop_after_epoch = getattr(args, "stop_after_epoch", None)
+    if stop_after_epoch is not None and not 1 <= stop_after_epoch <= training["max_epochs"]:
+        raise ValueError("--stop-after-epoch must be between 1 and training.max_epochs")
     seed = training["seed"]
     random.seed(seed)
     np.random.seed(seed)
@@ -329,6 +349,21 @@ def run(args):
         sampling_replacement=source_sampling["replacement"],
         **loader_options,
     )
+    source_prototype_loader = None
+    if alignment["enabled"] and alignment["objective"] == "source_class_prototype":
+        prototype_dataset = FaceDataset(
+            args.source_manifest,
+            "source_train",
+            transform=GuidanceTransform(preprocessing["image_size"], preprocessing["mean"], preprocessing["std"], flip=False),
+            au_cache=AUCache(source_au_cache),
+            spatial_cache=(AUSpatialCache(source_spatial_cache, manifest=args.source_manifest, peak_threshold=spatial["peak_threshold"]) if heatmap_enabled else None),
+            spatial_mode=spatial["mode"],
+            include_sample_id=True,
+        )
+        source_prototype_loader = torch.utils.data.DataLoader(
+            prototype_dataset, batch_size=training["batch_size"], shuffle=False,
+            drop_last=False, num_workers=training["num_workers"],
+        )
     target_loader = build_loader(
         args.target_manifest,
         "target_adaptation",
@@ -392,6 +427,7 @@ def run(args):
         seed=seed,
         max_epochs=training["max_epochs"],
         kmeans_interval=training["kmeans_interval"],
+        fresh_pseudo_label_weight=training["fresh_pseudo_label_weight"],
         str_epochs=tuple(training["str_epochs"]),
         amp=training["amp"],
         num_classes=len(CLASSES),
@@ -400,6 +436,9 @@ def run(args):
         au_lambda_learning_rate=guidance["lambda_learning_rate"],
         au_alignment_enabled=alignment["enabled"],
         au_alignment_mode=alignment["mode"],
+        au_alignment_objective=alignment["objective"],
+        au_alignment_prototype_n_eff_min=alignment["prototype_n_eff_min"],
+        au_alignment_eta_class=alignment["eta_class"],
         au_alignment_tau_mask=alignment["tau_mask"],
         au_alignment_n_eff_min=alignment["n_eff_min"],
         au_alignment_q_c=(
@@ -460,6 +499,8 @@ def run(args):
         scheduler=scheduler,
         scaler=scaler,
         source_loader=source_loader,
+        source_prototype_loader=source_prototype_loader,
+        source_prototype_manifest=(args.source_manifest if source_prototype_loader is not None else None),
         target_loader=target_loader,
         target_feature_loader=target_feature_loader,
         target_sample_ids=target_sample_ids,
@@ -518,7 +559,7 @@ def run(args):
             best_validation_accuracy,
         )
 
-    trainer.run(on_epoch_end=report_epoch, progress=True)
+    trainer.run(on_epoch_end=report_epoch, progress=True, stop_epoch=stop_after_epoch)
     return trainer.checkpoint_path
 
 

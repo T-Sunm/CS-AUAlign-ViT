@@ -2,7 +2,7 @@
 canonical_classes: [anger, disgust, fear, happiness, neutral, sadness, surprise]
 expw_split:
   seed: 20261027
-  ratios: [0.8, 0.1, 0.1]
+  ratios: [0.31427233, 0.31427233, 0.37145534]
 preprocessing:
   min_face_size: 20
   thresholds: [0.6, 0.7, 0.7]

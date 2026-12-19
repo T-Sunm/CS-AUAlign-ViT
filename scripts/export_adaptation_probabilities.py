@@ -67,7 +67,7 @@ def load_model(checkpoint, checkpoint_kind, source_checkpoint, device):
         banks.eval()
         return state, Path(checkpoint), preprocessing, model, banks
 
-    if state.get("schema_version") != ADAPTATION_CHECKPOINT_VERSION:
+    if state.get("schema_version") not in {3, ADAPTATION_CHECKPOINT_VERSION}:
         raise ValueError("Unsupported adaptation checkpoint schema")
     if not state.get("boundary_completed"):
         raise ValueError("Probability export requires a completed adaptation boundary")

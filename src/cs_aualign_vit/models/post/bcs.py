@@ -237,6 +237,9 @@ class POSTBCSModel(nn.Module):
     def forward_target_features(self, target_images):
         return self._pool(self._native_tokens(target_images, "target"), self.target_norm)
 
+    def forward_source_native_tokens(self, source_images):
+        return self._normalized_tokens(self._native_tokens(source_images, "source"), self.source_norm)
+
     def forward_features(self, source_images, target_images, guidance=None):
         self._validate_images(source_images, "source images")
         self._validate_images(target_images, "target images")

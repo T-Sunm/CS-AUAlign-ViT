@@ -24,6 +24,7 @@ def compute_prototype_losses(
     trusted_mask,
     *,
     num_classes=7,
+    sample_weights=None,
 ):
     """Return the four unweighted prototype losses from POST equations 5-9."""
     if type(num_classes) is not int or num_classes < 1:
@@ -58,10 +59,25 @@ def compute_prototype_losses(
         raise TypeError("source_labels and pseudo_labels must have integer dtype")
     if trusted_mask.dtype != torch.bool:
         raise TypeError("trusted_mask must have bool dtype")
+    if sample_weights is not None and (
+        not isinstance(sample_weights, torch.Tensor)
+        or sample_weights.shape != (shape[0],)
+        or sample_weights.dtype != torch.float32
+    ):
+        raise ValueError("sample_weights must have shape [B] and dtype float32")
 
     source_labels = source_labels.to(device=device, dtype=torch.long)
     pseudo_labels = pseudo_labels.to(device=device, dtype=torch.long)
     trusted_mask = trusted_mask.to(device=device)
+    sample_weights = (
+        trusted_mask.float() if sample_weights is None else sample_weights.to(device=device)
+    )
+    if (
+        not torch.isfinite(sample_weights).all()
+        or (sample_weights < 0).any()
+        or (sample_weights[~trusted_mask] != 0).any()
+    ):
+        raise ValueError("sample_weights must be finite, non-negative and zero for untrusted samples")
     if ((source_labels < 0) | (source_labels >= num_classes)).any():
         raise ValueError("source_labels contain a class outside [0, num_classes)")
     trusted_pseudo_labels = pseudo_labels[trusted_mask]
@@ -89,7 +105,7 @@ def compute_prototype_losses(
         losses = F.cross_entropy(
             inputs @ prototypes.T, safe_pseudo_labels, reduction="none"
         )
-        return (losses * trusted_mask).sum() / denominator
+        return (losses * sample_weights).sum() / denominator
 
     with torch.autocast(device_type=device.type, enabled=False):
         terms = {

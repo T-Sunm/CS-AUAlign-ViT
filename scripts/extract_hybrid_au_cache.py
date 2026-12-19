@@ -49,15 +49,16 @@ def main():
     parser.add_argument("--opengraph-root", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--split", default="train")
     args = parser.parse_args()
 
     scripts = Path(__file__).resolve().parent
     raw_dir = args.output.parent / "hybrid_raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    pyfeat = raw_dir / "str_pyfeat.csv"
-    opengraph = raw_dir / "str_opengraphau.csv"
-    merged = raw_dir / "str_hybrid.csv"
-    common = ["--manifest", str(args.manifest), "--split", "train", "--device", args.device]
+    pyfeat = raw_dir / f"{args.split}_pyfeat.csv"
+    opengraph = raw_dir / f"{args.split}_opengraphau.csv"
+    merged = raw_dir / f"{args.split}_hybrid.csv"
+    common = ["--manifest", str(args.manifest), "--split", args.split, "--device", args.device]
     subprocess.run(
         [sys.executable, str(scripts / "extract_au_prediction_cache.py"), "--detector", "pyfeat", "--output", str(pyfeat), *common],
         check=True,
@@ -95,6 +96,12 @@ def main():
         ],
         check=True,
     )
+    if args.split == "test":
+        if args.output.exists():
+            raise ValueError(f"Refusing to overwrite existing test cache: {args.output}")
+        os.replace(merged, args.output)
+        os.replace(merged.with_suffix(".json"), args.output.with_suffix(".json"))
+        return
     records = read(args.output)
     records.update(read(merged))
     write(args.output, records)
